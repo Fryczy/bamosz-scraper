@@ -1,0 +1,76 @@
+# Tests, then builds the proxy image and publishes it to GHCR:
+#   ghcr.io/<owner>/bamosz-scraper:latest        every push to main
+#   ghcr.io/<owner>/bamosz-scraper:sha-<short>   every push to main (pin or roll back to a build)
+#   ghcr.io/<owner>/bamosz-scraper:<x.y.z>, :<x.y> on tags vX.Y.Z
+# Pull requests run the tests and build the image without pushing it.
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"  # the Dockerfile's base image
+      - run: pip install . pytest
+      - run: python -m pytest -q
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          # GHCR names must be lowercase
+          images: ghcr.io/${{ github.repository_owner }}/bamosz-scraper
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=pr
+          # org.opencontainers.image.source (set by default) links the package to this repository
+          labels: |
+            org.opencontainers.image.title=bamosz-scraper
+            org.opencontainers.image.description=BAMOSZ fund-price proxy for Wealthfolio
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
