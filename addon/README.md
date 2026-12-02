@@ -60,36 +60,6 @@ The JSONPath expressions were checked with `jsonpath-rust 0.7.5`, the version We
 Desktop app instead of a server: run `bamosz serve` (or the container with `ports: 8080:8080`) somewhere the
 app can reach and use that URL as `--proxy-url`, e.g. `http://homelab.lan:8080`.
 
-### NixOS
-
-The flake exports the package and a module (`nixosModules.default`, options under `services.bamosz-proxy`):
-
-```nix
-# flake.nix
-inputs.bamosz-scraper = {
-  url = "github:Fryczy/bamosz-scraper";
-  inputs.nixpkgs.follows = "nixpkgs";   # the module builds the package with the host's nixpkgs anyway
-};
-
-# configuration
-imports = [ inputs.bamosz-scraper.nixosModules.default ];
-services.bamosz-proxy = {
-  enable = true;
-  allowedIsins = [ "HU0000702709" ];       # empty = any ISIN
-  # Default: hardened systemd service (DynamicUser) on listenAddress:port, 127.0.0.1:8080.
-  # When Wealthfolio runs in a container, run the proxy as a Nix-built container on a shared
-  # network instead, and use http://bamosz-proxy:8080 in the provider URLs:
-  container = {
-    enable = true;
-    extraOptions = [ "--network=<network Wealthfolio is on>" ];
-    # uid / gid (default 65534) own container.dataDir (default /var/lib/bamosz-proxy)
-  };
-};
-```
-
-The module doesn't choose the container runtime (`virtualisation.oci-containers.backend`) and opens no
-firewall ports. The package runs the test suite at build time. `nix build` builds the CLI.
-
 ---
 
 ## How BAMOSZ provides the data
