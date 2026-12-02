@@ -1,6 +1,7 @@
 """Offline tests: fake BAMOSZ + fake Wealthfolio over real HTTP. Fixture data is synthetic."""
 
 import json
+import pathlib
 import threading
 from datetime import date, datetime
 from decimal import Decimal
@@ -489,9 +490,50 @@ def test_volume_nulls_keep_alignment():
     assert quote_rows(no_nav, no_nav.prices[:1])[0]["volume"] == 0
 
 
-def test_old_cache_files_still_load(tmp_path):
+def test_old_cache_files_refetched_once(proxy, tmp_path):
+    """Upgrade from a version whose cache had no NAV: the old file must not keep volume null
+    until the next publication; it is refetched on first use (and kept as fallback)."""
+    from bamosz.proxy import CACHE_FORMAT, FundCache
+    url, cache, clock, _ = proxy                      # clock: Tue 1 Dec 18:00, 30 Nov is current
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / f"{ISIN}.json").write_text(json.dumps(       # format-1 file as written by v1.0 (a21a000)
+        {"isin": ISIN, "currency": "HUF", "fetched_at": clock["now"].timestamp(),
+         "prices": [["2026-11-30", "10.463348"]]}))
+    c = FundCache(BamoszClient(), old)
+    assert c._entries[ISIN].hist.prices[0].net_flow is None       # still readable
+    hist = c.history(ISIN)                                         # but refreshed right away
+    assert len(FakeBamosz.posts) == 1 and hist.prices[-2].units_outstanding == Decimal("2410642120")
+    saved = json.loads((old / f"{ISIN}.json").read_text())
+    assert saved["format"] == CACHE_FORMAT and len(saved["prices"][0]) == 4
+    c.history(ISIN)                                                # now current: no new request
+    assert len(FakeBamosz.posts) == 1
+
+
+def test_old_cache_kept_when_bamosz_down(patch_base, tmp_path, monkeypatch):
     from bamosz.proxy import FundCache
+    monkeypatch.setattr(schedule, "now_budapest", lambda: bp(2026, 12, 1, 18, 0))
     (tmp_path / f"{ISIN}.json").write_text(json.dumps(
         {"isin": ISIN, "currency": "HUF", "fetched_at": 0, "prices": [["2026-11-30", "10.463348"]]}))
-    e = FundCache(BamoszClient(), tmp_path)._entries[ISIN]
-    assert e.hist.prices[0].price == Decimal("10.463348") and e.hist.prices[0].net_flow is None
+    FakeBamosz.robots = "User-agent: *\nDisallow: /\n"            # every fetch now fails
+    c = FundCache(BamoszClient(), tmp_path, recheck_seconds=3600)
+    assert c.history(ISIN).prices[0].price == Decimal("10.463348")  # served from cache
+    c.history(ISIN)
+    assert c.upstream_requests == 1                                # failed retry is throttled
+
+
+def test_real_export_layout():
+    """Export as BAMOSZ served it on 2026-12-02 (more metadata, multi-line quoted field,
+    "NEÉ" and "Napi befjegy. forgalom" headers, decimals in the flow)."""
+    from bamosz.client import decode
+    from bamosz.proxy import history_payload
+    raw = (pathlib.Path(__file__).parent / "data" / "HU0000702709_2026-12-02.tsv").read_bytes()
+    h = parse_history_csv(decode(raw), ISIN)
+    assert (h.name, h.series, h.currency) == ("MBH Hazai Hosszú Kötvény Alap", "A sorozat", "HUF")
+    assert [p.date.isoformat() for p in h.prices] == ["2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"]
+    last = h.prices[-1]
+    assert (last.price, last.net_asset_value, last.net_flow) == (
+        Decimal("10.463348"), Decimal("25223387400"), Decimal("-13113177.56"))
+    q = history_payload(h, date(2026, 11, 30), date(2026, 11, 30), date(2026, 12, 2))["quotes"]
+    assert q == [{"date": "2026-11-30", "close": 10.463348, "volume": 2410642120,
+                  "netFlow": -13113177.56, "nav": 25223387400.0}]
