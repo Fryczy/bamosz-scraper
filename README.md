@@ -23,13 +23,16 @@ stored as future quotes. The proxy fixes all of that:
 * `GET /v1/history/{ISIN}?from=&to=` → `{"isin","name","currency","quotes":[{"date","close","volume","netFlow","nav"}…]}`
   — only the requested range, never dates after today. An empty range (weekend, holiday, not yet published) returns the
   newest earlier price, which Wealthfolio already has, instead of an error (`--no-pad` turns this off).
-* `GET /v1/latest/{ISIN}`, `GET /v1/info/{ISIN}`, `GET /health`.
-* **Volume.** Funds have no trading volume; BAMOSZ publishes the daily *net flow* (subscriptions minus
-  redemptions, "Napi bef. jegy forgalom"). `volume` is its size in fund units (`|netFlow| / close`), because
-  Wealthfolio rejects a quote with negative volume (and with it the price). The sign is in `netFlow` (fund
-  currency, negative = net redemptions). Where the export has no flow column, it is derived like BAMOSZ does,
-  from the change in units outstanding (`nav / close`) between published days. `null` when unknown (first day);
-  the key is always present, because Wealthfolio pairs `$.quotes[*].volume` with dates by position.
+* `GET /v1/latest/{ISIN}` (same fields for the newest price), `GET /v1/info/{ISIN}`, `GET /health`.
+* **Volume = units outstanding.** Investment funds have no trading volume. The proxy fills Wealthfolio's
+  `volume` with the number of fund units in issue that day, `nav / close` (BAMOSZ "Nettó eszközérték" ÷
+  "Árfolyam"): e.g. 25 223 387 400 HUF ÷ 10.463348 = 2 410 642 120 units. It shows how the fund's size moves,
+  separated from price changes (units rise with net subscriptions, fall with redemptions), and it is always
+  positive, so Wealthfolio never rejects the quote for it. `null` on days BAMOSZ gives no net asset value.
+  Two extra fields Wealthfolio doesn't map: `nav` (net asset value, fund currency) and `netFlow` (that day's
+  net subscriptions minus redemptions in the fund currency; BAMOSZ's "Napi bef. jegy forgalom" or, where the
+  export lacks it, derived from the change in units). Every key is always present (null when unknown), because
+  Wealthfolio pairs `$.quotes[*].volume` with the dates by position.
 * Per-fund cache on disk. BAMOSZ is asked only when a newer price is due (17:00 Budapest on the next business
   day); if the fund reports late, at most once an hour. If BAMOSZ is down, the last good data is served.
   However often Wealthfolio syncs, BAMOSZ sees about one request per fund per day.
@@ -101,6 +104,7 @@ disallowed**. Please check https://www.bamosz.hu/robots.txt yourself once.
   `{"quotes":[{"symbol","date","open","high","low","close","volume","currency","validationStatus"}],"overwriteExisting":false}`.
   Here `symbol` must be the **asset id**; `push` therefore first calls `/market-data/quotes/check`, which maps
   symbols to asset ids exactly like the UI.
+* `volume` in both formats is the same units-outstanding figure as in the proxy (0 when BAMOSZ gave no NAV).
 * The asset's quote currency must match the fund currency. Set the fund to **manual pricing** in Wealthfolio
   so the market-data sync doesn't try to price it from Yahoo.
 

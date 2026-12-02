@@ -82,9 +82,12 @@ class PricePoint:
     net_flow: Decimal | None = None
 
     @property
-    def unit_volume(self) -> Decimal | None:
-        """Units (fund shares) that changed hands net that day, as a non-negative number."""
-        return None if self.net_flow is None else (abs(self.net_flow) / self.price).quantize(Decimal(1))
+    def units_outstanding(self) -> Decimal | None:
+        """Fund units (investment shares) in issue that day: net asset value / unit price.
+        Used as the quote's volume in Wealthfolio."""
+        if self.net_asset_value is None or self.net_asset_value <= 0:
+            return None
+        return (self.net_asset_value / self.price).quantize(Decimal(1))
 
 
 @dataclass

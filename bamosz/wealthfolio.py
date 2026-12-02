@@ -45,7 +45,8 @@ def quote_rows(hist: FundHistory, points: Iterable[PricePoint], symbol: str | No
             "high": _num(p.price),
             "low": _num(p.price),
             "close": _num(p.price),
-            "volume": int(p.unit_volume) if p.unit_volume is not None else 0,
+            # units outstanding (nettó eszközérték / árfolyam); 0 when BAMOSZ gave no NAV
+            "volume": int(p.units_outstanding) if p.units_outstanding is not None else 0,
             "currency": cur,
         }
         for p in points

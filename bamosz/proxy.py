@@ -19,8 +19,8 @@ Endpoints (all JSON):
   GET /health
   GET /v1/history/{ISIN}?from=YYYY-MM-DD&to=YYYY-MM-DD
         {"isin","name","currency","quotes":[{"date","close","volume","netFlow","nav"},...]}
-        (oldest first). volume = |net flow| in fund units (Wealthfolio refuses negative volume);
-        netFlow = signed net subscriptions in the fund currency; null when unknown.
+        (oldest first). volume = units outstanding (nav / close); netFlow = net subscriptions
+        minus redemptions in the fund currency; nav = nettó eszközérték. null when unknown.
   GET /v1/latest/{ISIN}      {"isin","name","currency","date","close","volume","netFlow","nav"}
   GET /v1/info/{ISIN}        fund information table
 """
@@ -186,9 +186,11 @@ def _quote(p: PricePoint) -> dict:
     return {
         "date": p.date.isoformat(),
         "close": float(p.price),
-        # Wealthfolio rejects negative volumes, so volume is the size of the net flow in units;
-        # the direction is in netFlow (fund currency, negative = net redemptions)
-        "volume": None if p.unit_volume is None else int(p.unit_volume),
+        # Units outstanding (nettó eszközérték / árfolyam): funds have no trading volume, and this is
+        # the fund-size figure in Wealthfolio's unit-count sense (always positive, so never rejected)
+        "volume": None if p.units_outstanding is None else int(p.units_outstanding),
+        # Extras, not mapped in Wealthfolio: daily net subscriptions (fund currency, negative = net
+        # redemptions) and the net asset value itself
         "netFlow": None if p.net_flow is None else float(p.net_flow),
         "nav": None if p.net_asset_value is None else float(p.net_asset_value),
     }
