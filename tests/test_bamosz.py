@@ -3,6 +3,7 @@
 import json
 import threading
 from datetime import date, datetime
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -356,20 +357,27 @@ def test_proxy_history_range_and_cache(proxy):
     url, cache, clock, _ = proxy
     code, body = get(f"{url}/v1/history/{ISIN}?from=2026-11-26&to=2026-12-31")
     assert code == 200 and body["currency"] == "HUF"
-    assert body["quotes"] == [{"date": "2026-11-27", "close": 10.451}, {"date": "2026-11-30", "close": 10.463348}]
+    assert body["quotes"] == [
+        # derived from NAV/price: units grew by 7 048 263 (73.66 M HUF net inflow)
+        {"date": "2026-11-27", "close": 10.451, "volume": 7048263, "netFlow": 73661401.0, "nav": 25100000000.0},
+        # BAMOSZ's own flow column: -13 113 178 HUF -> 1 253 249 units, volume stays positive
+        {"date": "2026-11-30", "close": 10.463348, "volume": 1253249, "netFlow": -13113178.0,
+         "nav": 25223387400.0},
+    ]
     # whole history, still no forward-dated price
     code, body = get(f"{url}/v1/history/{ISIN}?from=2000-01-01&to=2030-01-01")
     assert [q["date"] for q in body["quotes"]] == ["2026-11-25", "2026-11-27", "2026-11-30"]
     code, body = get(f"{url}/v1/latest/{ISIN}")
     assert body == {"isin": ISIN, "name": "SYNTHETIC Hosszú Kötvény Alap", "currency": "HUF",
-                    "date": "2026-11-30", "close": 10.463348}
+                    "date": "2026-11-30", "close": 10.463348, "volume": 1253249, "netFlow": -13113178.0,
+                    "nav": 25223387400.0}
     assert len(FakeBamosz.posts) == 1  # three calls, one upstream request
 
 
 def test_proxy_empty_range_padding(proxy):
     url, *_ = proxy
     _, body = get(f"{url}/v1/history/{ISIN}?from=2026-12-01&to=2026-12-01")
-    assert body["quotes"] == [{"date": "2026-11-30", "close": 10.463348}]
+    assert [(q["date"], q["close"]) for q in body["quotes"]] == [("2026-11-30", 10.463348)]
 
 
 def test_proxy_refresh_schedule(proxy):
@@ -447,3 +455,33 @@ def test_proxy_refreshes_right_after_publication(proxy):
     get(f"{url}/v1/latest/{ISIN}")
     assert len(FakeBamosz.posts) == 2
     assert schedule.publication_time(date(2026, 11, 27)) == bp(2026, 11, 30, 17, 0)
+
+
+def test_volume_parsing():
+    h = parse_history_csv(CSV, ISIN)
+    first, nov27, nov30, dec2 = h.prices
+    assert first.net_flow is None and first.unit_volume is None        # nothing to compare with
+    assert (nov27.net_flow, nov27.unit_volume) == (Decimal("73661401"), Decimal("7048263"))
+    assert (nov30.net_flow, nov30.unit_volume) == (Decimal("-13113178"), Decimal("1253249"))  # column wins
+    # the "forgalom vált." (change) column must not be taken for the amount
+    h2 = parse_history_csv(CSV.replace('"Napi bef. jegy forgalom"', '"Napi befjegy forgalom vált."'), ISIN)
+    assert h2.prices[2].net_flow == Decimal("93731405")  # derived from NAV instead (column ignored)
+
+
+def test_volume_nulls_keep_alignment():
+    from bamosz.proxy import history_payload
+    h = parse_history_csv(CSV, ISIN)
+    body = history_payload(h, None, None, date(2026, 12, 1))
+    # every quote has every key, so "$.quotes[*].volume" lines up with "$.quotes[*].date"
+    assert all(set(q) == {"date", "close", "volume", "netFlow", "nav"} for q in body["quotes"])
+    assert [q["volume"] for q in body["quotes"]] == [None, 7048263, 1253249]
+    # manual-quote import: unknown volume becomes 0, never negative
+    assert [r["volume"] for r in quote_rows(h, h.prices)] == [0, 7048263, 1253249, 5785770]
+
+
+def test_old_cache_files_still_load(tmp_path):
+    from bamosz.proxy import FundCache
+    (tmp_path / f"{ISIN}.json").write_text(json.dumps(
+        {"isin": ISIN, "currency": "HUF", "fetched_at": 0, "prices": [["2026-11-30", "10.463348"]]}))
+    e = FundCache(BamoszClient(), tmp_path)._entries[ISIN]
+    assert e.hist.prices[0].price == Decimal("10.463348") and e.hist.prices[0].net_flow is None

@@ -18,8 +18,10 @@ BAMOSZ is down.
 Endpoints (all JSON):
   GET /health
   GET /v1/history/{ISIN}?from=YYYY-MM-DD&to=YYYY-MM-DD
-        {"isin","name","currency","quotes":[{"date","close"},...]}  (oldest first)
-  GET /v1/latest/{ISIN}      {"isin","name","currency","date","close"}
+        {"isin","name","currency","quotes":[{"date","close","volume","netFlow","nav"},...]}
+        (oldest first). volume = |net flow| in fund units (Wealthfolio refuses negative volume);
+        netFlow = signed net subscriptions in the fund currency; null when unknown.
+  GET /v1/latest/{ISIN}      {"isin","name","currency","date","close","volume","netFlow","nav"}
   GET /v1/info/{ISIN}        fund information table
 """
 
@@ -40,6 +42,17 @@ from . import schedule
 from .client import BamoszClient, BamoszError, FundHistory, PricePoint, RobotsDisallowed, validate_isin
 
 log = logging.getLogger("bamosz.proxy")
+
+
+def _s(v: Decimal | None) -> str | None:
+    return None if v is None else str(v)
+
+
+def _point(row: list) -> PricePoint:
+    """Cache row [date, price, nav, net_flow]; files from before volume support have 2 fields."""
+    dec = lambda v: None if v is None else Decimal(v)  # noqa: E731
+    nav, flow = (row[2:4] + [None, None])[:2]
+    return PricePoint(date.fromisoformat(row[0]), Decimal(row[1]), net_asset_value=dec(nav), net_flow=dec(flow))
 
 
 @dataclass
@@ -76,7 +89,7 @@ class FundCache:
         d = json.loads(f.read_text())
         hist = FundHistory(isin=d["isin"], name=d.get("name", ""), series=d.get("series", ""),
                            currency=d.get("currency", ""),
-                           prices=[PricePoint(date.fromisoformat(p[0]), Decimal(p[1])) for p in d["prices"]])
+                           prices=[_point(p) for p in d["prices"]])
         return _Entry(hist, d["fetched_at"])
 
     def _save(self, e: _Entry) -> None:
@@ -87,7 +100,8 @@ class FundCache:
         tmp = f.with_suffix(".tmp")
         tmp.write_text(json.dumps({"isin": h.isin, "name": h.name, "series": h.series, "currency": h.currency,
                                    "fetched_at": e.fetched_at,
-                                   "prices": [[p.date.isoformat(), str(p.price)] for p in h.prices]}))
+                                   "prices": [[p.date.isoformat(), str(p.price), _s(p.net_asset_value),
+                                               _s(p.net_flow)] for p in h.prices]}))
         tmp.replace(f)
 
     # -- lookup -----------------------------------------------------------
@@ -163,7 +177,21 @@ def history_payload(hist: FundHistory, start: date | None, end: date | None, tod
         # instead: it is a quote Wealthfolio already has, so nothing changes.
         earlier = [p for p in hist.prices if p.date <= end]
         points = earlier[-1:]
-    return {**_meta(hist), "quotes": [{"date": p.date.isoformat(), "close": float(p.price)} for p in points]}
+    return {**_meta(hist), "quotes": [_quote(p) for p in points]}
+
+
+def _quote(p: PricePoint) -> dict:
+    # Every key is always present (null when unknown): Wealthfolio matches "$.quotes[*].volume" to
+    # dates by position, and a missing key would shift later volumes onto the wrong days.
+    return {
+        "date": p.date.isoformat(),
+        "close": float(p.price),
+        # Wealthfolio rejects negative volumes, so volume is the size of the net flow in units;
+        # the direction is in netFlow (fund currency, negative = net redemptions)
+        "volume": None if p.unit_volume is None else int(p.unit_volume),
+        "netFlow": None if p.net_flow is None else float(p.net_flow),
+        "nav": None if p.net_asset_value is None else float(p.net_asset_value),
+    }
 
 
 def _meta(hist: FundHistory) -> dict:
@@ -217,7 +245,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not latest:
                 return self._json(404, {"error": f"no prices for {isin}"})
             p = latest[-1]
-            return self._json(200, {**_meta(hist), "date": p.date.isoformat(), "close": float(p.price)})
+            return self._json(200, {**_meta(hist), **_quote(p)})
         except ValueError as e:
             return self._json(400, {"error": str(e)})
         except RobotsDisallowed as e:
@@ -254,8 +282,9 @@ def provider_definition(proxy_url: str, code: str = "bamosz") -> dict:
         "useAsFallback": False,
         "sources": [
             {**common, "kind": "historical", "url": f"{base}/v1/history/{{ISIN}}?from={{FROM}}&to={{TO}}",
-             "pricePath": "$.quotes[*].close", "datePath": "$.quotes[*].date"},
+             "pricePath": "$.quotes[*].close", "datePath": "$.quotes[*].date",
+             "volumePath": "$.quotes[*].volume"},
             {**common, "kind": "latest", "url": f"{base}/v1/latest/{{ISIN}}",
-             "pricePath": "$.close", "datePath": "$.date"},
+             "pricePath": "$.close", "datePath": "$.date", "volumePath": "$.volume"},
         ],
     }

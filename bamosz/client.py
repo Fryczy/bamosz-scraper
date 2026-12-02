@@ -77,6 +77,14 @@ class PricePoint:
     price: Decimal
     net_asset_value: Decimal | None = None
     dividend: Decimal | None = None
+    # Net subscriptions minus redemptions that day, in the fund currency (negative = outflow).
+    # From BAMOSZ's "Napi bef. jegy forgalom" column, or derived from NAV and price.
+    net_flow: Decimal | None = None
+
+    @property
+    def unit_volume(self) -> Decimal | None:
+        """Units (fund shares) that changed hands net that day, as a non-negative number."""
+        return None if self.net_flow is None else (abs(self.net_flow) / self.price).quantize(Decimal(1))
 
 
 @dataclass
@@ -143,6 +151,16 @@ def decode(raw: bytes) -> str:
         return raw.decode("cp1250", errors="replace")
 
 
+def _derive_net_flows(prices: list[PricePoint]) -> None:
+    """Fill net_flow where BAMOSZ gave none, the way BAMOSZ computes it: from the change in units
+    outstanding (NAV / price) between consecutive published days, valued at the later price.
+    Working in units keeps dividend days right (a payout lowers NAV and price, not units)."""
+    for prev, cur in zip(prices, prices[1:]):
+        if cur.net_flow is None and prev.net_asset_value and cur.net_asset_value:
+            units = cur.net_asset_value / cur.price - prev.net_asset_value / prev.price
+            cur.net_flow = (units * cur.price).quantize(Decimal(1))
+
+
 def parse_history_csv(text: str, isin: str) -> FundHistory:
     """Parse the kuka.download export (any of the three separators)."""
     sample = "\n".join(text.splitlines()[:20])
@@ -173,6 +191,9 @@ def parse_history_csv(text: str, isin: str) -> FundHistory:
         return None
 
     nav_i, div_i = col("nettó eszközérték") or col("neé"), col("kifizetett hozam")
+    # "Napi bef. jegy forgalom" (amount); not "... forgalom vált." (its change)
+    flow_i = next((i for i, h in enumerate(header)
+                   if h.startswith("napi bef") and "forgalom" in h and "vált" not in h), None)
     by_date: dict[date, PricePoint] = {}
     for row in body:
         if len(row) < 2:
@@ -186,12 +207,14 @@ def parse_history_csv(text: str, isin: str) -> FundHistory:
             price=price,
             net_asset_value=_decimal(row[nav_i]) if nav_i is not None and nav_i < len(row) else None,
             dividend=_decimal(row[div_i]) if div_i is not None and div_i < len(row) else None,
+            net_flow=_decimal(row[flow_i]) if flow_i is not None and flow_i < len(row) else None,
         )
 
     if not by_date and header_idx is None:
         raise BamoszError(f"{isin}: response contains no price table (unknown ISIN or changed layout?)")
 
     hist.prices = [by_date[d] for d in sorted(by_date)]
+    _derive_net_flows(hist.prices)
     hist.name = hist.metadata.get("Alap neve", "")
     hist.series = hist.metadata.get("Befektetési sorozat megjelölése", "")
     hist.currency = hist.metadata.get("Befektetési jegy devizaneme", "").strip().upper()

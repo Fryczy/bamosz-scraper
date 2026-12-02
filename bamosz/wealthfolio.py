@@ -45,7 +45,7 @@ def quote_rows(hist: FundHistory, points: Iterable[PricePoint], symbol: str | No
             "high": _num(p.price),
             "low": _num(p.price),
             "close": _num(p.price),
-            "volume": 0,
+            "volume": int(p.unit_volume) if p.unit_volume is not None else 0,
             "currency": cur,
         }
         for p in points

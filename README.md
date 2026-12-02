@@ -20,10 +20,16 @@ source, main @ 2026-12-01): BAMOSZ only returns the full history, Wealthfolio do
 range, rows without a parseable date are stamped "now", and money-market funds' forward-dated prices would be
 stored as future quotes. The proxy fixes all of that:
 
-* `GET /v1/history/{ISIN}?from=&to=` → `{"isin","name","currency","quotes":[{"date","close"}…]}` — only the
-  requested range, never dates after today. An empty range (weekend, holiday, not yet published) returns the
+* `GET /v1/history/{ISIN}?from=&to=` → `{"isin","name","currency","quotes":[{"date","close","volume","netFlow","nav"}…]}`
+  — only the requested range, never dates after today. An empty range (weekend, holiday, not yet published) returns the
   newest earlier price, which Wealthfolio already has, instead of an error (`--no-pad` turns this off).
 * `GET /v1/latest/{ISIN}`, `GET /v1/info/{ISIN}`, `GET /health`.
+* **Volume.** Funds have no trading volume; BAMOSZ publishes the daily *net flow* (subscriptions minus
+  redemptions, "Napi bef. jegy forgalom"). `volume` is its size in fund units (`|netFlow| / close`), because
+  Wealthfolio rejects a quote with negative volume (and with it the price). The sign is in `netFlow` (fund
+  currency, negative = net redemptions). Where the export has no flow column, it is derived like BAMOSZ does,
+  from the change in units outstanding (`nav / close`) between published days. `null` when unknown (first day);
+  the key is always present, because Wealthfolio pairs `$.quotes[*].volume` with dates by position.
 * Per-fund cache on disk. BAMOSZ is asked only when a newer price is due (17:00 Budapest on the next business
   day); if the fund reports late, at most once an hour. If BAMOSZ is down, the last good data is served.
   However often Wealthfolio syncs, BAMOSZ sees about one request per fund per day.
