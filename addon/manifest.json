@@ -1,0 +1,25 @@
+{
+  "id": "bamosz-prices-addon",
+  "name": "BAMOSZ Fund Prices",
+  "version": "1.0.0",
+  "description": "Daily prices of Hungarian investment funds from bamosz.hu, written as manual quotes",
+  "author": "Frici",
+  "main": "dist/addon.js",
+  "sdkVersion": "3.13.1",
+  "minWealthfolioVersion": "3.11.0",
+  "enabled": true,
+  "hostDependencies": {
+    "@wealthfolio/addon-sdk": "^3.13.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "network": {
+    "allowedHosts": ["www.bamosz.hu"]
+  },
+  "permissions": [
+    { "category": "network", "functions": ["request"], "purpose": "Download fund price history from www.bamosz.hu" },
+    { "category": "quotes", "functions": ["update"], "purpose": "Store the downloaded prices as manual quotes" },
+    { "category": "accounts", "functions": ["getAll"], "purpose": "List accounts to find holdings to link" },
+    { "category": "portfolio", "functions": ["getHoldings"], "purpose": "List held funds so you can link them to an ISIN" }
+  ]
+}

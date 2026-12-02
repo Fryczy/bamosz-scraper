@@ -1,0 +1,32 @@
+{
+  "name": "bamosz-prices-addon",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/addon.js",
+  "scripts": {
+    "build": "vite build",
+    "dev:server": "wealthfolio dev",
+    "type-check": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "package": "mkdir -p dist && zip -r dist/$npm_package_name-$npm_package_version.zip manifest.json dist/addon.js README.md",
+    "bundle": "rm -rf dist && vite build && npm run package"
+  },
+  "peerDependencies": {
+    "@wealthfolio/addon-sdk": "^3.13.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "@wealthfolio/addon-dev-tools": "^3.13.1",
+    "@wealthfolio/addon-sdk": "^3.13.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.2"
+  }
+}

@@ -1,0 +1,12 @@
+# Runs next to Wealthfolio (docker image afadil/wealthfolio / wealthfolio/wealthfolio).
+services:
+  bamosz:
+    build: .
+    restart: unless-stopped
+    environment:
+      # ISIN or ISIN=<Wealthfolio symbol of that fund>
+      BAMOSZ_FUNDS: "HU0000702709=HU0000702709"
+      WF_URL: "http://wealthfolio:8088"     # remove to only write JSON/CSV files into ./data/out
+      WF_PASSWORD: "${WF_PASSWORD:-}"       # the password you log in to Wealthfolio with
+    volumes:
+      - ./data:/data
