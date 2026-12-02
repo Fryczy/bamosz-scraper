@@ -44,6 +44,10 @@ from .client import BamoszClient, BamoszError, FundHistory, PricePoint, RobotsDi
 log = logging.getLogger("bamosz.proxy")
 
 
+# 1: [date, price]; 2: [date, price, nav, net_flow]
+CACHE_FORMAT = 2
+
+
 def _s(v: Decimal | None) -> str | None:
     return None if v is None else str(v)
 
@@ -59,6 +63,9 @@ def _point(row: list) -> PricePoint:
 class _Entry:
     hist: FundHistory
     fetched_at: float  # wall clock, persisted
+    # Cache file layout; older layouts lack fields (e.g. NAV before 2), so such entries are refetched
+    format: int = 0
+    failed_at: float = 0.0  # last failed refresh (not persisted)
 
 
 class FundCache:
@@ -90,7 +97,7 @@ class FundCache:
         hist = FundHistory(isin=d["isin"], name=d.get("name", ""), series=d.get("series", ""),
                            currency=d.get("currency", ""),
                            prices=[_point(p) for p in d["prices"]])
-        return _Entry(hist, d["fetched_at"])
+        return _Entry(hist, d["fetched_at"], d.get("format", 1))
 
     def _save(self, e: _Entry) -> None:
         if not self.cache_dir:
@@ -99,7 +106,7 @@ class FundCache:
         f = self.cache_dir / f"{h.isin}.json"
         tmp = f.with_suffix(".tmp")
         tmp.write_text(json.dumps({"isin": h.isin, "name": h.name, "series": h.series, "currency": h.currency,
-                                   "fetched_at": e.fetched_at,
+                                   "format": e.format, "fetched_at": e.fetched_at,
                                    "prices": [[p.date.isoformat(), str(p.price), _s(p.net_asset_value),
                                                _s(p.net_flow)] for p in h.prices]}))
         tmp.replace(f)
@@ -122,15 +129,20 @@ class FundCache:
                 if e is None:
                     raise
                 log.warning("%s: BAMOSZ failed (%s); serving cached data up to %s", isin, err, e.hist.last_date)
-                e.fetched_at = _now()  # don't hammer a failing upstream
+                e.fetched_at = e.failed_at = _now()  # don't hammer a failing upstream
                 return e.hist
-            e = _Entry(hist, _now())
+            e = _Entry(hist, _now(), CACHE_FORMAT)
             self._entries[isin] = e
             self._save(e)
             log.info("%s: refreshed from BAMOSZ, newest %s", isin, hist.last_date)
             return hist
 
     def _stale(self, e: _Entry) -> bool:
+        if e.format < CACHE_FORMAT:
+            # Written by an older version without some fields: refetch now instead of serving
+            # nulls until the next publication (kept as fallback if BAMOSZ can't be reached;
+            # after a failed attempt, retry once per recheck period)
+            return _now() - e.failed_at >= self.recheck_seconds
         now = schedule.now_budapest()
         held = max((p.date for p in e.hist.prices if p.date <= now.date()), default=None)
         if not schedule.needs_fetch(held, now):
