@@ -195,6 +195,44 @@ def cmd_sync(args) -> int:
         time.sleep(max(60, (wake - schedule.now_budapest()).total_seconds()))
 
 
+def cmd_serve(args) -> int:
+    from .proxy import FundCache, make_server
+
+    allowed = os.environ.get("BAMOSZ_ALLOWED_ISINS", "").replace(",", " ").split()
+    allowed_set = {validate_isin(i) for i in allowed} or None
+    cache = FundCache(_client(args), Path(args.cache_dir) if args.cache_dir else None,
+                      recheck_seconds=args.recheck_minutes * 60)
+    srv = make_server(args.host, args.port, cache, allowed_set, pad_empty=not args.no_pad)
+    log.info("BAMOSZ proxy on http://%s:%d (cache %s, %s)", args.host, args.port, args.cache_dir or "memory",
+             f"{len(allowed_set)} allowed ISINs" if allowed_set else "any ISIN")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def cmd_register_provider(args) -> int:
+    from .proxy import provider_definition
+
+    definition = provider_definition(args.proxy_url, args.code)
+    if not args.wf_url:
+        _emit(definition, args.output)  # print it for manual entry / inspection
+        return 0
+    server = WealthfolioServer(args.wf_url, password=args.wf_password or os.environ.get("WF_PASSWORD"),
+                               token=os.environ.get("WF_TOKEN"))
+    log.info("custom provider '%s' %s in Wealthfolio", args.code, server.register_provider(definition))
+    if args.test_isin:
+        for src in definition["sources"]:
+            r = server.test_source(src, validate_isin(args.test_isin))
+            status = "OK" if r.get("success") else "FAILED"
+            log.info("test %s source: %s price=%s date=%s %s", src["kind"], status, r.get("price"), r.get("date"),
+                     r.get("error") or "")
+            if not r.get("success"):
+                return 1
+    return 0
+
+
 def cmd_next_run(args) -> int:
     now = schedule.now_budapest()
     _emit({"now": now.isoformat(timespec="minutes"),
@@ -246,6 +284,26 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--retry-minutes", type=int, default=60)
     s.add_argument("--retry-until-hour", type=int, default=23)
     s.set_defaults(func=cmd_sync)
+
+    s = sub.add_parser("serve", help="run the HTTP proxy that Wealthfolio uses as a custom market-data provider")
+    s.add_argument("--host", default=os.environ.get("BAMOSZ_HOST", "0.0.0.0"))
+    s.add_argument("--port", type=int, default=int(os.environ.get("BAMOSZ_PORT", "8080")))
+    s.add_argument("--cache-dir", default=os.environ.get("BAMOSZ_CACHE_DIR", "./cache"))
+    s.add_argument("--recheck-minutes", type=int, default=60,
+                   help="when a fund's price is due but missing, ask BAMOSZ at most this often")
+    s.add_argument("--no-pad", action="store_true",
+                   help="return an empty list for ranges without prices instead of the newest earlier price")
+    s.set_defaults(func=cmd_serve)
+
+    s = sub.add_parser("register-provider", help="create/update the BAMOSZ custom provider in Wealthfolio")
+    s.add_argument("--proxy-url", required=True,
+                   help="URL at which the Wealthfolio server/app reaches the proxy, e.g. http://bamosz-proxy:8080")
+    s.add_argument("--wf-url", default=os.environ.get("WF_URL"), help="omit to just print the definition")
+    s.add_argument("--wf-password", default=None)
+    s.add_argument("--code", default="bamosz")
+    s.add_argument("--test-isin", help="afterwards let Wealthfolio test both sources with this ISIN")
+    s.add_argument("-o", "--output")
+    s.set_defaults(func=cmd_register_provider)
 
     s = sub.add_parser("next-run", help="show expected data date and next publication time")
     s.set_defaults(func=cmd_next_run)

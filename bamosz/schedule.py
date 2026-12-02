@@ -87,3 +87,8 @@ def next_publication(now: datetime | None = None) -> datetime:
     if not (is_business_day(d) and now.time() < PUBLISH_TIME):
         d = next_business_day(d)
     return datetime.combine(d, PUBLISH_TIME, TZ)
+
+
+def publication_time(price_date: date) -> datetime:
+    """Moment the price for `price_date` is expected on the site (next business day, PUBLISH_TIME)."""
+    return datetime.combine(next_business_day(price_date), PUBLISH_TIME, TZ)

@@ -20,6 +20,7 @@ import csv
 import html
 import io
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +33,7 @@ from decimal import Decimal, InvalidOperation
 BASE_URL = "https://www.bamosz.hu"
 DOWNLOAD_PATH = "/bamosz-public-alapoldal-portlet/kuka.download"
 FUND_PAGE_PATH = "/alapoldal"
+ROBOTS_TTL = 24 * 3600  # re-read robots.txt daily in long-running processes
 USER_AGENT = "bamosz-wealthfolio/1.0 (+personal portfolio sync; one request per fund per day)"
 
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
@@ -222,13 +224,16 @@ class BamoszClient:
         self.respect_robots = respect_robots
         self.pause_seconds = pause_seconds
         self._robots: urllib.robotparser.RobotFileParser | None = None
+        self._robots_at = 0.0
         self._last_request = 0.0
+        # one request at a time across threads (the proxy serves concurrent clients)
+        self._lock = threading.Lock()
 
     # -- plumbing ---------------------------------------------------------
     def _check_robots(self, path: str) -> None:
         if not self.respect_robots:
             return
-        if self._robots is None:
+        if self._robots is None or time.monotonic() - self._robots_at > ROBOTS_TTL:
             rp = urllib.robotparser.RobotFileParser()
             try:
                 req = urllib.request.Request(self.base_url + "/robots.txt", headers={"User-Agent": USER_AGENT})
@@ -240,10 +245,15 @@ class BamoszClient:
             except urllib.error.URLError:
                 rp.parse([])
             self._robots = rp
+            self._robots_at = time.monotonic()
         if not self._robots.can_fetch(USER_AGENT, self.base_url + path):
             raise RobotsDisallowed(f"robots.txt of {self.base_url} disallows {path}; not fetching")
 
     def _request(self, path: str, data: dict[str, str] | None = None, query: dict[str, str] | None = None) -> bytes:
+        with self._lock:
+            return self._request_locked(path, data, query)
+
+    def _request_locked(self, path: str, data: dict[str, str] | None, query: dict[str, str] | None) -> bytes:
         self._check_robots(path)
         wait = self.pause_seconds - (time.monotonic() - self._last_request)
         if wait > 0:

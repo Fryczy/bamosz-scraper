@@ -1,14 +1,55 @@
-# bamosz-wealthfolio
+# bamosz-scraper
 
-Daily prices of Hungarian investment funds from **www.bamosz.hu**, imported into **Wealthfolio**.
+Daily prices of Hungarian investment funds from **www.bamosz.hu** for **Wealthfolio**.
 
-Two ways to run it, sharing the same findings:
+Three ways to get the prices in, sharing the same findings:
 
-| | `addon/` – Wealthfolio add-on | `bamosz/` – Python CLI / Docker |
-|---|---|---|
-| Runs | inside Wealthfolio (desktop or self-hosted web UI), at start-up and hourly **while the app is open** | unattended, on a server (cron or `--loop` container) |
-| Writes | manual quotes via the add-on API | JSON / CSV files, and/or pushes to the Wealthfolio server API |
-| Use when | you use the desktop app, or don't mind a sync when you open it | you self-host Wealthfolio and want prices even when nobody opens it |
+| | **Proxy provider** (recommended) | Manual quotes: Python `sync` | Manual quotes: add-on |
+|---|---|---|---|
+| How | `bamosz serve` is registered in Wealthfolio as a *custom market-data provider*; Wealthfolio's own market-data sync asks it | pushes quotes to the Wealthfolio server API, or writes JSON/CSV files | Wealthfolio add-on writes quotes while the app is open |
+| Asset setup | normal market-priced asset, preferred provider = BAMOSZ | asset priced manually | asset priced manually |
+| Runs | always on (container next to Wealthfolio) | cron or `--loop` container | inside Wealthfolio, at start-up and hourly |
+
+---
+
+## Proxy provider for Wealthfolio
+
+Wealthfolio's custom providers call a URL template per asset (`{ISIN}`, `{FROM}`, `{TO}`) and read prices with
+JSONPath; private-network hosts are allowed. Pointing one straight at BAMOSZ works badly (checked in Wealthfolio's
+source, main @ 2026-12-01): BAMOSZ only returns the full history, Wealthfolio does not filter rows to the requested
+range, rows without a parseable date are stamped "now", and money-market funds' forward-dated prices would be
+stored as future quotes. The proxy fixes all of that:
+
+* `GET /v1/history/{ISIN}?from=&to=` → `{"isin","name","currency","quotes":[{"date","close"}…]}` — only the
+  requested range, never dates after today. An empty range (weekend, holiday, not yet published) returns the
+  newest earlier price, which Wealthfolio already has, instead of an error (`--no-pad` turns this off).
+* `GET /v1/latest/{ISIN}`, `GET /v1/info/{ISIN}`, `GET /health`.
+* Per-fund cache on disk. BAMOSZ is asked only when a newer price is due (17:00 Budapest on the next business
+  day); if the fund reports late, at most once an hour. If BAMOSZ is down, the last good data is served.
+  However often Wealthfolio syncs, BAMOSZ sees about one request per fund per day.
+* `BAMOSZ_ALLOWED_ISINS` limits which funds it will fetch, so it is not an open relay.
+
+The JSONPath expressions were checked with `jsonpath-rust 0.7.5`, the version Wealthfolio uses.
+
+### Setup
+
+1. Run the proxy next to Wealthfolio (same Docker network):
+   ```bash
+   docker compose up -d --build                     # service "bamosz-proxy", port 8080 inside the network
+   ```
+2. Register it in Wealthfolio (creates the provider, or updates it on re-run) and let Wealthfolio test it:
+   ```bash
+   WF_PASSWORD=... docker compose run --rm bamosz-proxy register-provider \
+       --proxy-url http://bamosz-proxy:8080 --wf-url http://wealthfolio:8088 --test-isin HU0000702709
+   ```
+   `--proxy-url` is the address *Wealthfolio* uses to reach the proxy. Without `--wf-url` the command prints the
+   provider JSON, so you can enter it by hand under Settings → Market Data → custom providers.
+3. In Wealthfolio, edit each fund asset: fill in **ISIN**, set **Preferred provider** to **BAMOSZ**, keep it
+   market-priced (not manual). Then refresh market data.
+   The provider is created with *use as fallback* off, so only funds you assign to it use it.
+
+Desktop app instead of a server: run `bamosz serve` (or the container with `ports: 8080:8080`) somewhere the
+app can reach and use that URL as `--proxy-url`, e.g. `http://homelab.lan:8080`.
 
 ---
 
@@ -46,7 +87,7 @@ disallowed**. Please check https://www.bamosz.hu/robots.txt yourself once.
 
 ---
 
-## Wealthfolio import format (checked against wealthfolio main, 2026-12-01, v3.13)
+## Manual quotes: Wealthfolio import format (checked against wealthfolio main, 2026-12-01, v3.13)
 
 * **UI import** (Settings → Market Data → Import quotes) takes **CSV only**:
   `symbol,date,open,high,low,close,volume,currency` — `symbol` may be the asset's symbol or id.
@@ -71,7 +112,10 @@ bamosz history HU0000702709 --days 30 --symbol MBH-HHK        # symbol as named 
 bamosz history HU0000702709 --format raw                      # incl. net asset value, dividends
 bamosz next-run                                               # expected data date + next publication
 
-# incremental, schedule-aware; writes files and/or pushes to a Wealthfolio server
+bamosz serve --port 8080 --cache-dir ./cache                  # proxy provider (see above)
+bamosz register-provider --proxy-url http://host:8080 [--wf-url ... --test-isin ...]
+
+# manual quotes: incremental, schedule-aware; writes files and/or pushes to a Wealthfolio server
 bamosz sync HU0000702709=MBH-HHK HU0000713821 --out-dir out --csv
 WF_PASSWORD=... bamosz sync HU0000702709=MBH-HHK --wf-url http://wealthfolio:8088
 bamosz sync ... --loop        # long-running: sleeps until 17:00 on the next business day
@@ -82,12 +126,9 @@ bamosz sync ... --loop        # long-running: sleeps until 17:00 on the next bus
 
 ### Docker
 
-```bash
-docker compose up -d --build      # see compose.yml: BAMOSZ_FUNDS, WF_URL, WF_PASSWORD
-```
-Image entrypoint is `bamosz`; default command `sync --loop --csv`; state and files in `/data`.
-For cron instead of the loop: `docker run --rm -v ./data:/data -e BAMOSZ_FUNDS=... bamosz-wealthfolio sync`
-at e.g. `15 17 * * 1-5` and `15 21 * * 1-5` (Europe/Budapest).
+Image entrypoint is `bamosz`, default command `serve` (port 8080, cache in `/data`). For manual quotes instead:
+`docker run --rm -v bamosz-data:/data -e BAMOSZ_FUNDS=HU0000702709=MYSYMBOL -e WF_URL=... -e WF_PASSWORD=... <image> sync`
+from cron at e.g. `15 17 * * 1-5` and `15 21 * * 1-5` (Europe/Budapest), or `sync --loop` as a service.
 
 ---
 

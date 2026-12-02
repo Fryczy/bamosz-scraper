@@ -23,6 +23,7 @@ import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Iterable
 
@@ -105,6 +106,28 @@ class WealthfolioServer:
             return
         self._call("POST", "/auth/login", {"password": self.password})
         self._logged_in = True
+
+    def register_provider(self, definition: dict) -> str:
+        """Create or update a custom market-data provider. Returns 'created' or 'updated'."""
+        self.login()
+        code = definition["code"]
+        existing = self._call("GET", "/custom-providers") or []
+        if any(s.get("providerId") == code for p in existing for s in p.get("sources", [])):
+            update = {k: definition[k] for k in ("name", "description", "priority", "useAsFallback", "sources")}
+            self._call("PUT", f"/custom-providers/{code}", update)
+            return "updated"
+        self._call("POST", "/custom-providers", definition)
+        return "created"
+
+    def test_source(self, source: dict, isin: str, currency: str = "HUF") -> dict:
+        """Run Wealthfolio's own source test (it fetches the proxy from the Wealthfolio server)."""
+        self.login()
+        keys = ("format", "url", "pricePath", "datePath", "dateFormat", "currencyPath", "method", "dateTimezone")
+        req = {k: source[k] for k in keys if k in source}
+        today = date.today()
+        req.update(symbol=isin, isin=isin, currency=currency,
+                   **{"from": (today - timedelta(days=14)).isoformat(), "to": today.isoformat()})
+        return self._call("POST", "/custom-providers/test-source", req)
 
     def import_quotes(self, rows: list[dict], overwrite: bool = False) -> dict:
         """Resolve symbols via /check, then import. Returns a summary."""

@@ -87,8 +87,42 @@ class FakeWealthfolio(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    providers: dict = {}
+
+    def _authed(self):
+        return "wf_session=abc" in (self.headers.get("Cookie") or "")
+
+    def do_GET(self):
+        if not self._authed():
+            return self._json(401, {"error": "unauthorized"})
+        if self.path == "/api/v1/custom-providers":
+            return self._json(200, [{"id": "uuid-" + c, "name": p["name"],
+                                     "sources": [{**s, "providerId": c} for s in p["sources"]]}
+                                    for c, p in self.providers.items()])
+        self._json(404, {})
+
+    def do_PUT(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        code = self.path.rsplit("/", 1)[-1]
+        if not self._authed() or code not in self.providers:
+            return self._json(404, {})
+        self.providers[code].update(payload)
+        self._json(200, {})
+
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/v1/custom-providers" and self._authed():
+            assert payload["code"] not in self.providers
+            self.providers[payload["code"]] = payload
+            return self._json(200, {"id": "uuid"})
+        if self.path == "/api/v1/custom-providers/test-source" and self._authed():
+            # emulate Wealthfolio: fetch the URL template from the server side
+            import urllib.request
+            url = payload["url"].replace("{ISIN}", payload["isin"]).replace("{FROM}", payload["from"]) \
+                .replace("{TO}", payload["to"])
+            body = json.loads(urllib.request.urlopen(url).read())
+            q = body["quotes"][-1] if "quotes" in body else body
+            return self._json(200, {"success": True, "price": q["close"], "date": q["date"]})
         if self.path == "/api/v1/auth/login":
             if payload["password"] != "secret":
                 return self._json(401, {"error": "bad"})
@@ -132,6 +166,7 @@ def servers():
         threading.Thread(target=s.serve_forever, daemon=True).start()
         started.append(s)
     FakeWealthfolio.store = {}
+    FakeWealthfolio.providers = {}
     FakeBamosz.posts = []
     FakeBamosz.robots = "User-agent: *\nDisallow: /web/guest/\n"
     yield [f"http://127.0.0.1:{s.server_address[1]}" for s in started]
@@ -290,3 +325,124 @@ def test_wf_bad_password(patch_base):
                                                                           "open": 1, "high": 1, "low": 1,
                                                                           "close": 1, "volume": 0,
                                                                           "currency": "HUF"}])
+
+
+# -- proxy provider ----------------------------------------------------------
+
+@pytest.fixture
+def proxy(patch_base, tmp_path, monkeypatch):
+    from bamosz.proxy import FundCache, make_server
+    clock = {"now": bp(2026, 12, 1, 18, 0)}
+    monkeypatch.setattr(schedule, "now_budapest", lambda: clock["now"])
+    cache = FundCache(BamoszClient(), tmp_path / "cache", recheck_seconds=3600)
+    srv = make_server("127.0.0.1", 0, cache, allowed={ISIN})
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}", cache, clock, patch_base
+    srv.shutdown()
+
+
+def get(url):
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_proxy_history_range_and_cache(proxy):
+    url, cache, clock, _ = proxy
+    code, body = get(f"{url}/v1/history/{ISIN}?from=2026-11-26&to=2026-12-31")
+    assert code == 200 and body["currency"] == "HUF"
+    assert body["quotes"] == [{"date": "2026-11-27", "close": 10.451}, {"date": "2026-11-30", "close": 10.463348}]
+    # whole history, still no forward-dated price
+    code, body = get(f"{url}/v1/history/{ISIN}?from=2000-01-01&to=2030-01-01")
+    assert [q["date"] for q in body["quotes"]] == ["2026-11-25", "2026-11-27", "2026-11-30"]
+    code, body = get(f"{url}/v1/latest/{ISIN}")
+    assert body == {"isin": ISIN, "name": "SYNTHETIC Hosszú Kötvény Alap", "currency": "HUF",
+                    "date": "2026-11-30", "close": 10.463348}
+    assert len(FakeBamosz.posts) == 1  # three calls, one upstream request
+
+
+def test_proxy_empty_range_padding(proxy):
+    url, *_ = proxy
+    _, body = get(f"{url}/v1/history/{ISIN}?from=2026-12-01&to=2026-12-01")
+    assert body["quotes"] == [{"date": "2026-11-30", "close": 10.463348}]
+
+
+def test_proxy_refresh_schedule(proxy):
+    url, cache, clock, _ = proxy
+    get(f"{url}/v1/latest/{ISIN}")
+    assert len(FakeBamosz.posts) == 1
+    # Wed 2 Dec: the fixture already holds a (forward-dated) 2 Dec price -> still current
+    clock["now"] = bp(2026, 12, 2, 18, 0)
+    get(f"{url}/v1/latest/{ISIN}")
+    assert len(FakeBamosz.posts) == 1
+    # Fri 4 Dec 18:00: Thu's price is due and missing -> one refresh, then rate-limited for an hour
+    clock["now"] = bp(2026, 12, 4, 18, 0)
+    get(f"{url}/v1/latest/{ISIN}")
+    get(f"{url}/v1/latest/{ISIN}")
+    assert len(FakeBamosz.posts) == 2
+    # pretend the recheck period passed
+    for e in cache._entries.values():
+        e.fetched_at -= 3601
+    get(f"{url}/v1/latest/{ISIN}")
+    assert len(FakeBamosz.posts) == 3
+
+
+def test_proxy_persists_and_serves_stale(proxy, tmp_path):
+    from bamosz.proxy import FundCache
+    url, cache, clock, _ = proxy
+    get(f"{url}/v1/latest/{ISIN}")
+    # a new process reads the cache file and needs no upstream request
+    fresh = FundCache(BamoszClient(), tmp_path / "cache")
+    assert fresh.history(ISIN).last_date == date(2026, 12, 2)
+    assert len(FakeBamosz.posts) == 1
+    # upstream broken while data is due: stale data is served, not an error
+    clock["now"] = bp(2026, 12, 4, 18, 0)
+    FakeBamosz.robots = "User-agent: *\nDisallow: /\n"
+    fresh.client._robots = None
+    assert fresh.history(ISIN).last_date == date(2026, 12, 2)
+
+
+def test_proxy_errors(proxy):
+    url, *_ = proxy
+    assert get(f"{url}/v1/history/HU0000702708")[0] == 400        # bad check digit
+    assert get(f"{url}/v1/history/HU0000713821")[0] == 403        # not in allow-list
+    assert get(f"{url}/v1/history/{ISIN}?from=yesterday")[0] == 400
+    assert get(f"{url}/nope")[0] == 404
+    assert get(f"{url}/health")[1]["ok"] is True
+
+
+def test_register_provider_and_wealthfolio_test(proxy, monkeypatch):
+    url, cache, clock, (_, wf_url) = proxy
+    monkeypatch.setenv("WF_PASSWORD", "secret")
+    args = ["register-provider", "--proxy-url", url, "--wf-url", wf_url, "--test-isin", ISIN]
+    assert cli.main(args) == 0
+    p = FakeWealthfolio.providers["bamosz"]
+    assert p["useAsFallback"] is False
+    hist = next(s for s in p["sources"] if s["kind"] == "historical")
+    assert hist["url"] == f"{url}/v1/history/{{ISIN}}?from={{FROM}}&to={{TO}}"
+    assert (hist["pricePath"], hist["datePath"]) == ("$.quotes[*].close", "$.quotes[*].date")
+    # second run updates instead of failing on the duplicate code
+    assert cli.main(args) == 0
+    assert len(FakeWealthfolio.providers) == 1
+
+
+def test_register_provider_prints_definition(capsys):
+    assert cli.main(["register-provider", "--proxy-url", "http://bamosz-proxy:8080/"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["code"] == "bamosz" and d["sources"][1]["url"] == "http://bamosz-proxy:8080/v1/latest/{ISIN}"
+
+
+def test_proxy_refreshes_right_after_publication(proxy):
+    url, cache, clock, _ = proxy
+    clock["now"] = bp(2026, 12, 4, 16, 50)        # Fri before publication: Wed due, 2 Dec held -> current
+    get(f"{url}/v1/latest/{ISIN}")
+    for e in cache._entries.values():
+        e.fetched_at = bp(2026, 12, 4, 16, 50).timestamp()
+    clock["now"] = bp(2026, 12, 4, 17, 5)          # Thu's price now due; last fetch predates it
+    get(f"{url}/v1/latest/{ISIN}")
+    assert len(FakeBamosz.posts) == 2
+    assert schedule.publication_time(date(2026, 11, 27)) == bp(2026, 11, 30, 17, 0)

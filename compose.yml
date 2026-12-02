@@ -1,12 +1,20 @@
-# Runs next to Wealthfolio (docker image afadil/wealthfolio / wealthfolio/wealthfolio).
+# Put this next to Wealthfolio (same Docker network), then once:
+#   docker compose run --rm bamosz-proxy register-provider \
+#       --proxy-url http://bamosz-proxy:8080 --wf-url http://wealthfolio:8088 --test-isin HU0000702709
+# (WF_PASSWORD in the environment if Wealthfolio has a password)
 services:
-  bamosz:
+  bamosz-proxy:
     build: .
     restart: unless-stopped
     environment:
-      # ISIN or ISIN=<Wealthfolio symbol of that fund>
-      BAMOSZ_FUNDS: "HU0000702709=HU0000702709"
-      WF_URL: "http://wealthfolio:8088"     # remove to only write JSON/CSV files into ./data/out
-      WF_PASSWORD: "${WF_PASSWORD:-}"       # the password you log in to Wealthfolio with
+      # Optional allow-list so the proxy only fetches your funds (comma/space separated)
+      BAMOSZ_ALLOWED_ISINS: ""
+      WF_PASSWORD: "${WF_PASSWORD:-}"
     volumes:
-      - ./data:/data
+      - bamosz-data:/data   # named volume: writable by the non-root container user
+    # Only needed if the Wealthfolio *desktop app* on another machine uses the proxy:
+    # ports:
+    #   - "8080:8080"
+
+volumes:
+  bamosz-data:
