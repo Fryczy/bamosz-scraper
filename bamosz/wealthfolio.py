@@ -102,9 +102,25 @@ class WealthfolioServer:
             raise WealthfolioError(f"{method} {path}: HTTP {e.code} {detail}") from e
 
     def login(self) -> None:
+        """Password login. The session token arrives as the `wf_session` cookie; it is reused as a
+        Bearer token (the server accepts both), because with WF_COOKIE_SECURE=true a client on
+        plain HTTP (e.g. container to container) would never send the cookie back."""
         if self._logged_in or self.token or not self.password:
             return
-        self._call("POST", "/auth/login", {"password": self.password})
+        req = urllib.request.Request(self.url + "/api/v1/auth/login",
+                                     data=json.dumps({"password": self.password}).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                cookies = r.headers.get_all("Set-Cookie") or []
+        except urllib.error.HTTPError as e:
+            raise WealthfolioError(f"login: HTTP {e.code} {e.read().decode(errors='replace')[:200]}") from e
+        for c in cookies:
+            name, _, rest = c.partition("=")
+            if name.strip() == "wf_session":
+                self.token = rest.split(";", 1)[0].strip()
+        if not self.token:
+            raise WealthfolioError("login: no wf_session cookie in the response")
         self._logged_in = True
 
     def register_provider(self, definition: dict) -> str:

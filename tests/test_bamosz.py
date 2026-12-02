@@ -90,7 +90,8 @@ class FakeWealthfolio(BaseHTTPRequestHandler):
     providers: dict = {}
 
     def _authed(self):
-        return "wf_session=abc" in (self.headers.get("Cookie") or "")
+        return (self.headers.get("Authorization") == "Bearer abc"
+                or "wf_session=abc" in (self.headers.get("Cookie") or ""))
 
     def do_GET(self):
         if not self._authed():
@@ -126,8 +127,8 @@ class FakeWealthfolio(BaseHTTPRequestHandler):
         if self.path == "/api/v1/auth/login":
             if payload["password"] != "secret":
                 return self._json(401, {"error": "bad"})
-            return self._json(200, {"authenticated": True}, {"Set-Cookie": "wf_session=abc; Path=/"})
-        if "wf_session=abc" not in (self.headers.get("Cookie") or ""):
+            return self._json(200, {"authenticated": True}, {"Set-Cookie": "wf_session=abc; HttpOnly; SameSite=Lax; Path=/api; Max-Age=3600; Secure"})
+        if not self._authed():
             return self._json(401, {"error": "unauthorized"})
         if self.path == "/api/v1/market-data/quotes/check":
             lines = bytes(payload["content"]).decode().splitlines()
