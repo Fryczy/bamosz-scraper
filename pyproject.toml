@@ -3,7 +3,7 @@ name = "bamosz-wealthfolio"
 version = "1.0.0"
 description = "Scrape Hungarian fund prices from BAMOSZ and import them into Wealthfolio"
 requires-python = ">=3.10"
-dependencies = ["holidays>=0.50"]
+dependencies = ["holidays>=0.50", "tzdata"]  # tzdata: Europe/Budapest even without a system tz database
 
 [project.scripts]
 bamosz = "bamosz.cli:main"

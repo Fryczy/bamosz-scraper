@@ -136,6 +136,21 @@ bamosz sync ... --loop        # long-running: sleeps until 17:00 on the next bus
 
 ### Docker
 
+**Published image:** `ghcr.io/fryczy/bamosz-scraper` (built by `.github/workflows/docker-image.yml` after the
+tests pass):
+
+| tag | when |
+|---|---|
+| `latest` | every push to `main` |
+| `sha-<short commit>` | every push to `main`; pin this to stay on (or roll back to) one build |
+| `<x.y.z>`, `<x.y>` | tags `vX.Y.Z` |
+
+Pull requests run the tests and build the image without publishing it. GHCR packages start **private** even
+for a public repository (they inherit the repository's access, not its visibility), so pulls need
+`docker login ghcr.io` with a token that has `read:packages`, unless you make the package public in its
+settings.
+
+
 Image entrypoint is `bamosz`, default command `serve` (port 8080, cache in `/data`). For manual quotes instead:
 `docker run --rm -v bamosz-data:/data -e BAMOSZ_FUNDS=HU0000702709=MYSYMBOL -e WF_URL=... -e WF_PASSWORD=... <image> sync`
 from cron at e.g. `15 17 * * 1-5` and `15 21 * * 1-5` (Europe/Budapest), or `sync --loop` as a service.
